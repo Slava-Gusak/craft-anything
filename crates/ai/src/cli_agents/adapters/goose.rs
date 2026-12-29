@@ -2,6 +2,27 @@ use super::*;
 
 pub struct Goose;
 
+// Goose's split_command_args treats backslashes literally, not as shell escapes.
+// A single-quoted word preserves JSON's double quotes. Escape apostrophes at the
+// JSON layer only: the MCP helper decodes them when it reads TargetContext.
+fn extension_command(mcp: &McpCommand) -> Option<String> {
+    let mut words = Vec::with_capacity(mcp.args.len() + 1);
+    let mut target = false;
+    for word in std::iter::once(&mcp.command).chain(&mcp.args) {
+        if target {
+            words.push(format!("'{}'", word.replace('\'', r"\u0027")));
+        } else if word.is_empty() || (word.contains('"') && word.contains('\'')) {
+            // Goose has no escape for both delimiters in a non-JSON path.
+            return None;
+        } else {
+            let quote = if word.contains('"') { '\'' } else { '"' };
+            words.push(format!("{quote}{word}{quote}"));
+        }
+        target = word == "--target";
+    }
+    Some(format!("{MCP_NAME}:{}", words.join(" ")))
+}
+
 impl AgentAdapter for Goose {
     fn ids(&self) -> &'static [&'static str] {
         &["goose"]
@@ -11,15 +32,27 @@ impl AgentAdapter for Goose {
         let mut args = vec!["run".into(), "-i".into(), "-".into(), "--no-session".into(), "--output-format".into(), "stream-json".into()];
         args.extend(cx.options.args.iter().cloned());
         if !cx.question {
-            // Goose splits this one argument itself, not through a shell. Double quotes keep
-            // spaces and apostrophes together; Windows backslashes are literal.
-            let mut extension = format!("{MCP_NAME}:\"{}\"", cx.mcp.command);
-            for arg in &cx.mcp.args {
-                extension.push_str(&format!(" \"{arg}\""));
-            }
-            args.extend(["--with-extension".into(), extension]);
+            args.extend(["--with-extension".into(), extension_command(cx.mcp).unwrap_or_default()]);
         }
         args
+    }
+
+    fn check_argv(&self, _program: &str, args: &[String]) -> Result<(), ToolError> {
+        if args.windows(2).any(|pair| pair == ["--with-extension", ""]) {
+            return Err(ToolError::invalid("Goose can't read an empty tool server path or one containing both single and double quotes.")
+                .with_remediation("Choose a path without double quotes."));
+        }
+        Ok(())
+    }
+
+    fn validate_access(&self, access: Access) -> Result<(), ToolError> {
+        match access {
+            Access::CleanRoomAnalyse | Access::CleanRoomBuild | Access::CleanRoomQuestion => {
+                Err(ToolError::invalid("Goose can't run in Clean room because its own tools can read files outside Craft Anything's checks.")
+                    .with_remediation("Choose an agent that supports Clean room, or use Deep mode if you trust Goose to read the original."))
+            }
+            Access::Analyse | Access::Build | Access::Question => Ok(()),
+        }
     }
 
     fn prompt_on_stdin(&self) -> bool {
@@ -39,6 +72,7 @@ impl AgentAdapter for Goose {
                 }
             }
             Some("complete") => {
+                p.saw_result = true;
                 // These are turn totals, not deltas. A failed run can emit complete too.
                 let input = v["input_tokens"].as_u64();
                 let output = v["output_tokens"].as_u64();
@@ -111,10 +145,47 @@ mod tests {
             notes: None,
         };
         let adapter = AgentAdapters::built_in().for_backend("goose", &options);
-        let args = build_args(adapter.as_ref(), &options, "hello", "", &mcp, None, Access::CleanRoomBuild);
+        let args = build_args(adapter.as_ref(), &options, "hello", "", &mcp, None, Access::Build);
         let expected =
             r#"craft-anything:"Program Files\Craft Anything\craft-anything-cli.exe" "mcp" "--project" "Example's work\test" "--inbox" "Build notes""#;
         assert!(args.windows(2).any(|pair| pair == ["--with-extension", expected]), "{args:?}");
+    }
+
+    #[test]
+    fn goose_refuses_only_clean_room_access() {
+        for access in [Access::CleanRoomAnalyse, Access::CleanRoomBuild, Access::CleanRoomQuestion] {
+            let error = Goose.validate_access(access).unwrap_err();
+            assert!(error.message.contains("Clean room"));
+            assert!(error.remediation.is_some());
+        }
+        for access in [Access::Analyse, Access::Build, Access::Question] {
+            Goose.validate_access(access).unwrap();
+        }
+    }
+
+    #[test]
+    fn goose_preserves_target_json_and_windows_paths() {
+        use craft_anything_engine::{TargetKind, target::TargetContext};
+        let target =
+            TargetContext { path: r#"Example's work\folder with spaces\a "quoted" file"#.into(), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None };
+        let mut mcp = McpCommand::local_or_remote(true, None, None);
+        mcp.args.extend(["--target".into(), serde_json::to_string(&target).unwrap(), "--inbox".into(), r"Builder's notes\inbox".into()]);
+        let command = extension_command(&mcp).unwrap();
+        let json = command
+            .strip_prefix(r#"craft-anything:"craft-anything-cli" "mcp" "--target" '"#)
+            .unwrap()
+            .strip_suffix(r#"' "--inbox" "Builder's notes\inbox""#)
+            .unwrap();
+        assert!(!json.contains('\''));
+        assert_eq!(serde_json::from_str::<TargetContext>(json).unwrap().path, target.path);
+    }
+
+    #[test]
+    fn goose_refuses_unrepresentable_helper_paths_before_launch() {
+        let mut mcp = McpCommand::local_or_remote(true, None, None);
+        mcp.command = r#"A's "tools"/helper"#.into();
+        let args = build_args(&Goose, &BackendOptions::default(), "", "", &mcp, None, Access::Analyse);
+        assert!(Goose.check_argv("goose", &args).is_err());
     }
 
     #[test]
@@ -136,7 +207,15 @@ mod tests {
         assert!(matches!(answer.as_slice(), [AgentEvent::TextDelta { text }] if text == "reply"));
         p.line(r#"{"type":"complete","input_tokens":512,"output_tokens":42,"cost_usd":0.01}"#);
         assert_eq!((p.input_tokens, p.output_tokens, p.cost_usd), (512, 42, Some(0.01)));
-        assert!(p.usage_reported);
+        assert!(p.usage_reported && p.saw_result && !p.said_error);
+    }
+
+    #[test]
+    fn goose_completion_after_an_error_still_ends_the_turn() {
+        let mut p = StreamParser::new(adapter_for("goose"));
         assert!(matches!(p.line(r#"{"type":"error","error":"failed"}"#).as_slice(), [AgentEvent::Error { message, .. }] if message == "failed"));
+        assert!(p.said_error && !p.saw_result);
+        assert!(p.line(r#"{"type":"complete"}"#).is_empty());
+        assert!(p.saw_result && p.said_error);
     }
 }
